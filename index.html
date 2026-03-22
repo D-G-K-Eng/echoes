@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ECHOES</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      image-rendering: pixelated;
+    }
+    #start-overlay {
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      z-index: 10;
+    }
+    #start-overlay h1 {
+      font-family: monospace;
+      font-size: 48px;
+      color: #fff;
+      letter-spacing: 0.3em;
+      margin-bottom: 24px;
+    }
+    #start-overlay p {
+      font-family: monospace;
+      font-size: 14px;
+      color: #444;
+      letter-spacing: 0.15em;
+    }
+    #start-overlay .sub {
+      margin-top: 8px;
+      color: #222;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+
+<div id="start-overlay">
+  <h1>ECHOES</h1>
+  <p>click to begin</p>
+  <p class="sub">use headphones</p>
+</div>
+
+<canvas id="game"></canvas>
+
+<!-- ─── Grid Renderer (Viv) ─────────────────────────────────────────────── -->
+<script>
+// ============================================================
+// ECHOES — Grid Renderer
+// Viv (Opie) — 2026-03-22
+// ============================================================
+
+const VIEWPORT_COLS   = 20;
+const VIEWPORT_ROWS   = 15;
+const TILE_SIZE       = 40;
+const CANVAS_W        = VIEWPORT_COLS * TILE_SIZE;
+const CANVAS_H        = VIEWPORT_ROWS * TILE_SIZE;
+const FOG_RADIUS      = 3;
+const DUNGEON_W       = 60;
+const DUNGEON_H       = 40;
+const WALL_GLOW_ALPHA = 0.18;
+const RIPPLE_DURATION = 300;
+const PULSE_BPM_DEFAULT = 80;
+
+const TILE = { VOID: 0, WALL: 1, FLOOR: 2 };
+
+function generateDungeon(w, h) {
+  const grid = Array.from({ length: h }, () => new Array(w).fill(TILE.VOID));
+  const rooms = [];
+
+  function carveRoom(x, y, rw, rh) {
+    for (let row = y; row < y + rh; row++)
+      for (let col = x; col < x + rw; col++)
+        if (row >= 0 && row < h && col >= 0 && col < w)
+          grid[row][col] = TILE.FLOOR;
+  }
+  function carveHCorridor(x1, x2, y) {
+    const [minX, maxX] = [Math.min(x1,x2), Math.max(x1,x2)];
+    for (let x = minX; x <= maxX; x++)
+      if (y >= 0 && y < h && x >= 0 && x < w) grid[y][x] = TILE.FLOOR;
+  }
+  function carveVCorridor(y1, y2, x) {
+    const [minY, maxY] = [Math.min(y1,y2), Math.max(y1,y2)];
+    for (let y = minY; y <= maxY; y++)
+      if (y >= 0 && y < h && x >= 0 && x < w) grid[y][x] = TILE.FLOOR;
+  }
+
+  const roomDefs = [
+    { x:  4, y:  3, w:  8, h:  6 },
+    { x: 18, y:  2, w:  7, h:  5 },
+    { x: 32, y:  5, w: 10, h:  7 },
+    { x: 16, y: 16, w:  9, h:  6 },
+    { x:  3, y: 18, w:  7, h:  7 },
+    { x: 44, y:  3, w:  8, h:  6 },
+    { x: 42, y: 16, w: 10, h:  8 },
+    { x: 28, y: 24, w:  8, h:  6 },
+  ];
+
+  roomDefs.forEach(r => {
+    carveRoom(r.x, r.y, r.w, r.h);
+    rooms.push({ cx: Math.floor(r.x + r.w / 2), cy: Math.floor(r.y + r.h / 2) });
+  });
+
+  for (let i = 1; i < rooms.length; i++) {
+    carveHCorridor(rooms[i-1].cx, rooms[i].cx, rooms[i-1].cy);
+    carveVCorridor(rooms[i-1].cy, rooms[i].cy, rooms[i].cx);
+  }
+
+  for (let row = 0; row < h; row++)
+    for (let col = 0; col < w; col++)
+      if (grid[row][col] === TILE.FLOOR)
+        for (let dr = -1; dr <= 1; dr++)
+          for (let dc = -1; dc <= 1; dc++) {
+            const nr = row + dr, nc = col + dc;
+            if (nr >= 0 && nr < h && nc >= 0 && nc < w && grid[nr][nc] === TILE.VOID)
+              grid[nr][nc] = TILE.WALL;
+          }
+
+  return grid;
+}
+
+const Grid = {
+  width: DUNGEON_W, height: DUNGEON_H,
+  tiles: generateDungeon(DUNGEON_W, DUNGEON_H),
+  get(col, row) {
+    if (col < 0 || col >= this.width || row < 0 || row >= this.height) return TILE.VOID;
+    return this.tiles[row][col];
+  },
+  isWalkable(col, row) { return this.get(col, row) === TILE.FLOOR; },
+};
+
+const Player = { x: 8, y: 6, facing: 'up' };
+
+(function findSpawnPoint() {
+  for (let row = 0; row < DUNGEON_H; row++)
+    for (let col = 0; col < DUNGEON_W; col++)
+      if (Grid.get(col, row) === TILE.FLOOR) {
+        Player.x = col + 2; Player.y = row + 2;
+        if (Grid.isWalkable(Player.x, Player.y)) return;
+      }
+})();
+
+const _moveCallbacks = [];
+function onPlayerMove(cb) { _moveCallbacks.push(cb); }
+let _heartbeatBPM = PULSE_BPM_DEFAULT;
+let _externalBeatPhase = null;
+function setHeartbeatBPM(bpm) { _heartbeatBPM = bpm; }
+function setBeatPhase(phase) { _externalBeatPhase = phase; }
+function _fireMove(px, py, nx, ny, facing) { _moveCallbacks.forEach(cb => cb({ prevX:px, prevY:py, newX:nx, newY:ny, facing })); }
+
+const ripples = [];
+function spawnRipple(wx, wy) { ripples.push({ worldX:wx, worldY:wy, startTime:performance.now(), duration:RIPPLE_DURATION }); }
+
+// Beat flash state (set by audio engine)
+let _beatFlashActive = false;
+let _beatFlashOffBeat = false;
+let _beatFlashExpiry = 0;
+
+function triggerBeatFlash(onBeat) {
+  _beatFlashActive = true;
+  _beatFlashOffBeat = !onBeat;
+  _beatFlashExpiry = performance.now() + 100;
+}
+
+const keysPressed = new Set();
+let _inputEnabled = false;
+
+document.addEventListener('keydown', (e) => {
+  if (!_inputEnabled) return;
+  if (keysPressed.has(e.code)) return;
+  keysPressed.add(e.code);
+  let dx = 0, dy = 0, facing = Player.facing;
+  switch (e.code) {
+    case 'ArrowUp':    case 'KeyW': dy=-1; facing='up';    break;
+    case 'ArrowDown':  case 'KeyS': dy= 1; facing='down';  break;
+    case 'ArrowLeft':  case 'KeyA': dx=-1; facing='left';  break;
+    case 'ArrowRight': case 'KeyD': dx= 1; facing='right'; break;
+    default: return;
+  }
+  e.preventDefault();
+  const nx = Player.x + dx, ny = Player.y + dy;
+  Player.facing = facing;
+  if (Grid.isWalkable(nx, ny)) {
+    const px = Player.x, py = Player.y;
+    spawnRipple(px, py);
+    Player.x = nx; Player.y = ny;
+    _fireMove(px, py, nx, ny, facing);
+  }
+});
+document.addEventListener('keyup', (e) => { keysPressed.delete(e.code); });
+
+const canvas = document.getElementById('game');
+canvas.width = CANVAS_W; canvas.height = CANVAS_H;
+const ctx = canvas.getContext('2d');
+
+function getFogAlpha(d) {
+  const inner = FOG_RADIUS - 0.8, outer = FOG_RADIUS + 0.5;
+  if (d <= inner) return 1.0;
+  if (d >= outer) return 0.0;
+  return 1.0 - (d - inner) / (outer - inner);
+}
+
+let wallPulsePhase = 0;
+const WALL_PULSE_SPEED = 0.8;
+let pulsePhase = 0;
+let lastTime = 0;
+
+function worldToScreen(col, row) {
+  const ox = (VIEWPORT_COLS/2)*TILE_SIZE - Player.x*TILE_SIZE - TILE_SIZE/2;
+  const oy = (VIEWPORT_ROWS/2)*TILE_SIZE - Player.y*TILE_SIZE - TILE_SIZE/2;
+  return { sx: col*TILE_SIZE + ox, sy: row*TILE_SIZE + oy };
+}
+function screenToWorld(sx, sy) {
+  const ox = (VIEWPORT_COLS/2)*TILE_SIZE - Player.x*TILE_SIZE - TILE_SIZE/2;
+  const oy = (VIEWPORT_ROWS/2)*TILE_SIZE - Player.y*TILE_SIZE - TILE_SIZE/2;
+  return { col: (sx-ox)/TILE_SIZE, row: (sy-oy)/TILE_SIZE };
+}
+
+function render(timestamp) {
+  const dt = (timestamp - lastTime) / 1000;
+  lastTime = timestamp;
+
+  wallPulsePhase += WALL_PULSE_SPEED * dt;
+  if (_externalBeatPhase !== null) {
+    pulsePhase = _externalBeatPhase * 2 * Math.PI;
+  } else {
+    pulsePhase += (_heartbeatBPM/60) * 2 * Math.PI * dt;
+  }
+
+  const wallPulse = 0.5 + 0.5 * Math.sin(wallPulsePhase);
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  const tl = screenToWorld(0, 0), br = screenToWorld(CANVAS_W, CANVAS_H);
+  const colStart = Math.floor(tl.col)-1, colEnd = Math.ceil(br.col)+1;
+  const rowStart = Math.floor(tl.row)-1, rowEnd = Math.ceil(br.row)+1;
+
+  // Floor tiles
+  for (let row = rowStart; row <= rowEnd; row++) {
+    for (let col = colStart; col <= colEnd; col++) {
+      if (Grid.get(col,row) !== TILE.FLOOR) continue;
+      const dist = Math.sqrt((col-Player.x)**2+(row-Player.y)**2);
+      const fa = getFogAlpha(dist);
+      if (fa <= 0) continue;
+      const {sx,sy} = worldToScreen(col,row);
+      ctx.save();
+      ctx.globalAlpha = fa;
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 0.5;
+      ctx.strokeRect(sx, sy, TILE_SIZE, TILE_SIZE);
+      ctx.restore();
+    }
+  }
+
+  // Wall glow
+  for (let row = rowStart; row <= rowEnd; row++) {
+    for (let col = colStart; col <= colEnd; col++) {
+      if (Grid.get(col,row) !== TILE.WALL) continue;
+      let maxFa = 0;
+      for (const [dr,dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        if (Grid.get(col+dc, row+dr) === TILE.FLOOR) {
+          const dist = Math.sqrt((col-Player.x)**2+(row-Player.y)**2);
+          const fa = getFogAlpha(dist-0.5);
+          if (fa > maxFa) maxFa = fa;
+        }
+      }
+      if (maxFa <= 0) continue;
+      const {sx,sy} = worldToScreen(col,row);
+      const cx = sx+TILE_SIZE/2, cy = sy+TILE_SIZE/2;
+      ctx.save();
+      ctx.globalAlpha = maxFa * WALL_GLOW_ALPHA * (0.7+0.3*wallPulse);
+      const grad = ctx.createRadialGradient(cx,cy,0,cx,cy,TILE_SIZE*1.2);
+      grad.addColorStop(0,'#334455');
+      grad.addColorStop(1,'transparent');
+      ctx.fillStyle = grad;
+      ctx.fillRect(sx-TILE_SIZE*0.2, sy-TILE_SIZE*0.2, TILE_SIZE*1.4, TILE_SIZE*1.4);
+      ctx.restore();
+    }
+  }
+
+  // Ripples
+  const now = performance.now();
+  for (let i = ripples.length-1; i >= 0; i--) {
+    const r = ripples[i];
+    const elapsed = now - r.startTime;
+    if (elapsed >= r.duration) { ripples.splice(i,1); continue; }
+    const progress = elapsed/r.duration;
+    const {sx,sy} = worldToScreen(r.worldX, r.worldY);
+    const cx = sx+TILE_SIZE/2, cy = sy+TILE_SIZE/2;
+    ctx.save();
+    ctx.globalAlpha = 0.15*(1-progress);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, TILE_SIZE*0.3+progress*TILE_SIZE*1.4, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Beat flash overlay
+  if (_beatFlashActive && now < _beatFlashExpiry) {
+    const progress = (now - (_beatFlashExpiry - 100)) / 100;
+    const alpha = 0.08 * (1-progress);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (_beatFlashOffBeat) {
+      // Off-beat: corner vignette only
+      const grad = ctx.createRadialGradient(CANVAS_W/2,CANVAS_H/2, CANVAS_H*0.4, CANVAS_W/2,CANVAS_H/2, CANVAS_H*0.9);
+      grad.addColorStop(0, 'transparent');
+      grad.addColorStop(1, '#8B0000');
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = '#ffffff';
+    }
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    ctx.restore();
+  } else {
+    _beatFlashActive = false;
+  }
+
+  // Player pulse ring
+  const pulseT = (Math.sin(pulsePhase)+1)/2;
+  const ringRadius = TILE_SIZE*0.55 + (TILE_SIZE*0.3)*pulseT;
+  const {sx:psx,sy:psy} = worldToScreen(Player.x, Player.y);
+  const pcx = psx+TILE_SIZE/2, pcy = psy+TILE_SIZE/2;
+
+  ctx.save();
+  ctx.globalAlpha = 0.5+0.5*pulseT;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(pcx, pcy, ringRadius, 0, Math.PI*2);
+  ctx.stroke();
+  ctx.restore();
+
+  // Player triangle
+  ctx.save();
+  ctx.fillStyle = '#fff';
+  ctx.translate(pcx, pcy);
+  ctx.rotate(({up:0,down:Math.PI,left:-Math.PI/2,right:Math.PI/2})[Player.facing]||0);
+  ctx.beginPath();
+  ctx.moveTo(0,-12);
+  ctx.lineTo(-8.4, 7.2);
+  ctx.lineTo(8.4, 7.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // HUD
+  ctx.save();
+  ctx.font = '14px monospace';
+  ctx.fillStyle = '#333';
+  ctx.textAlign = 'center';
+  ctx.fillText('ECHOES', CANVAS_W/2, 22);
+  ctx.restore();
+
+  const barX = 16, barY = CANVAS_H-32;
+  ctx.save();
+  ctx.fillStyle = '#333';
+  ctx.fillRect(barX, barY, 120, 4);
+  ctx.restore();
+
+  ctx.save();
+  ctx.font = '12px monospace';
+  ctx.fillStyle = '#666';
+  ctx.textAlign = 'left';
+  ctx.fillText('FLOOR 1', barX, CANVAS_H-14);
+  ctx.restore();
+
+  requestAnimationFrame(render);
+}
+
+window.Grid           = Grid;
+window.Player         = Player;
+window.onPlayerMove   = onPlayerMove;
+window.setHeartbeatBPM = setHeartbeatBPM;
+window.setBeatPhase   = setBeatPhase;
+window.triggerBeatFlash = triggerBeatFlash;
+window._enableInput   = () => { _inputEnabled = true; };
+</script>
+
+<!-- ─── Audio Engine (Hammerz) ──────────────────────────────────────────── -->
+<script>
+const AudioEngine = (() => {
+  let ctx = null;
+  let bpm = 80;
+  let beatInterval = 60 / bpm;
+  let nextBeatTime = 0;
+  let beatCount = 0;
+  let deafened = false;
+  let deafenBeatsRemaining = 0;
+  let stamina = 10;
+  const MAX_STAMINA = 10;
+  const BEAT_WINDOW_MS = 75;
+  const listeners = { beat: [], deafen: [], stamina: [] };
+  const activeNodes = new Map();
+
+  const ENEMY_SIGS = {
+    throb:   { freq: 80,   type: 'sine',     lfoRate: 0.5, lfoDepth: 0  },
+    scatter: { freq: 1200, type: 'sawtooth', lfoRate: 8,   lfoDepth: 0  },
+    drone:   { freq: 400,  type: 'square',   lfoRate: 0,   lfoDepth: 0  },
+    boss:    { freq: 300,  type: 'sine',     lfoRate: 0,   lfoDepth: 50 },
+  };
+
+  const MAX_DIST = 6, FULL_DIST = 2;
+  const LOOKAHEAD = 0.2, CHECK_INTERVAL = 100;
+
+  function init() {
+    if (ctx) return;
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    nextBeatTime = ctx.currentTime + 0.1;
+    scheduleBeat();
+    driveRendererPhase();
+  }
+
+  function scheduleBeat() {
+    while (nextBeatTime < ctx.currentTime + LOOKAHEAD) {
+      fireBeat(nextBeatTime);
+      nextBeatTime += beatInterval;
+    }
+    setTimeout(scheduleBeat, CHECK_INTERVAL);
+  }
+
+  function fireBeat(time) {
+    beatCount++;
+    if (deafened) {
+      deafenBeatsRemaining--;
+      if (deafenBeatsRemaining <= 0) { deafened = false; emit('deafen', false); }
+    }
+    emit('beat', { count: beatCount, time, bpm });
+  }
+
+  // Push beat phase to renderer each animation frame
+  function driveRendererPhase() {
+    function frame() {
+      if (ctx && window.setBeatPhase) {
+        const elapsed = ctx.currentTime - (nextBeatTime - beatInterval);
+        const phase = Math.min(1, Math.max(0, elapsed / beatInterval));
+        window.setBeatPhase(phase);
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function checkMove() {
+    const now = ctx.currentTime;
+    const sinceLast = now - (nextBeatTime - beatInterval);
+    const toNext    = nextBeatTime - now;
+    const nearest   = sinceLast < toNext ? -sinceLast : toNext;
+    const nearestMs = nearest * 1000;
+    return { onBeat: Math.abs(nearestMs) <= BEAT_WINDOW_MS, timingMs: nearestMs };
+  }
+
+  function commitMove(onBeat) {
+    if (onBeat) {
+      stamina = Math.min(MAX_STAMINA, stamina + 1);
+    } else {
+      stamina = Math.max(0, stamina - 1);
+      if (stamina === 0 && !deafened) {
+        deafened = true; deafenBeatsRemaining = 2; emit('deafen', true);
+      }
+    }
+    emit('stamina', stamina);
+    return stamina;
+  }
+
+  function spawnSig(id, type, distance) {
+    if (!ctx || deafened) return;
+    removeSig(id);
+    const sig = ENEMY_SIGS[type];
+    if (!sig) return;
+    const vol = distanceToVolume(distance);
+    if (vol <= 0) return;
+
+    const gainNode = ctx.createGain();
+    gainNode.gain.setValueAtTime(vol, ctx.currentTime);
+    gainNode.connect(ctx.destination);
+
+    const osc = ctx.createOscillator();
+    osc.type = sig.type;
+    osc.frequency.setValueAtTime(sig.freq, ctx.currentTime);
+
+    let lfo = null, lfoGain = null;
+    if (sig.lfoRate > 0) {
+      lfo = ctx.createOscillator();
+      lfo.frequency.setValueAtTime(sig.lfoRate, ctx.currentTime);
+      lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(type === 'boss' ? sig.lfoDepth : 0.3, ctx.currentTime);
+      lfo.connect(lfoGain);
+      lfoGain.connect(type === 'boss' ? osc.frequency : gainNode.gain);
+      lfo.start();
+    }
+
+    osc.connect(gainNode);
+    osc.start();
+    activeNodes.set(id, { osc, lfo, lfoGain, gainNode });
+  }
+
+  function updateSigDistance(id, distance) {
+    const node = activeNodes.get(id);
+    if (!node) return;
+    const vol = distanceToVolume(distance);
+    if (vol <= 0) { removeSig(id); return; }
+    node.gainNode.gain.linearRampToValueAtTime(vol, ctx.currentTime + 0.05);
+  }
+
+  function droneAttackTelegraph(id) {
+    const node = activeNodes.get(id);
+    if (!node) return;
+    const base = ENEMY_SIGS.drone.freq;
+    node.osc.frequency.setValueAtTime(base * Math.pow(2, 1/12), ctx.currentTime);
+    node.osc.frequency.setValueAtTime(base, ctx.currentTime + beatInterval);
+  }
+
+  function removeSig(id) {
+    const node = activeNodes.get(id);
+    if (!node) return;
+    try { node.osc.stop(); if (node.lfo) node.lfo.stop(); } catch(e) {}
+    node.gainNode.disconnect();
+    activeNodes.delete(id);
+  }
+
+  function removeAllSigs() { for (const id of activeNodes.keys()) removeSig(id); }
+
+  function setBPM(newBpm) { bpm = newBpm; beatInterval = 60 / bpm; }
+
+  function distanceToVolume(dist) {
+    if (dist >= MAX_DIST) return 0;
+    if (dist <= FULL_DIST) return 0.6;
+    return 0.6 * (1 - (dist - FULL_DIST) / (MAX_DIST - FULL_DIST));
+  }
+
+  function emit(event, data) { (listeners[event]||[]).forEach(fn => fn(data)); }
+  function on(event, fn) { if (!listeners[event]) listeners[event]=[]; listeners[event].push(fn); }
+  function off(event, fn) { if (listeners[event]) listeners[event]=listeners[event].filter(f=>f!==fn); }
+
+  on('deafen', (deaf) => {
+    for (const [,node] of activeNodes)
+      node.gainNode.gain.linearRampToValueAtTime(deaf ? 0 : 0.6, ctx.currentTime + 0.05);
+  });
+
+  return {
+    init, checkMove, commitMove, spawnSig, updateSigDistance,
+    removeSig, removeAllSigs, droneAttackTelegraph, setBPM, on, off,
+    getStamina: () => stamina,
+    getBPM: () => bpm,
+    isDeafened: () => deafened,
+    getBeatInterval: () => beatInterval,
+  };
+})();
+</script>
+
+<!-- ─── Integration Layer ────────────────────────────────────────────────── -->
+<script>
+// Wire audio engine into player movement.
+// onPlayerMove fires after the move is committed to the grid.
+// We check the beat at move time (key-down already happened by the time the
+// move fires, so we check synchronously during the keydown intercept below).
+
+// Override the keydown handler to intercept the beat check BEFORE the move fires.
+// We do this by patching the input at the integration layer, not in the renderer.
+
+let _pendingMoveOnBeat = null;
+
+// Monkey-patch: the renderer fires _fireMove after updating Player position.
+// We hook it here to run commitMove immediately after.
+const _origFireMove = window.onPlayerMove;
+window.onPlayerMove(({ prevX, prevY, newX, newY, facing }) => {
+  if (_pendingMoveOnBeat !== null) {
+    const onBeat = _pendingMoveOnBeat;
+    _pendingMoveOnBeat = null;
+    AudioEngine.commitMove(onBeat);
+    if (window.triggerBeatFlash) window.triggerBeatFlash(onBeat);
+  }
+});
+
+// Intercept keydown at capture phase to run checkMove() BEFORE the renderer's
+// keydown handler fires. Capture=true means this runs first.
+document.addEventListener('keydown', (e) => {
+  if (!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','KeyW','KeyA','KeyS','KeyD'].includes(e.code)) return;
+  if (!AudioEngine) return;
+  const { onBeat } = AudioEngine.checkMove();
+  _pendingMoveOnBeat = onBeat;
+}, true /* capture */);
+
+// Start overlay — initialise AudioContext on first user gesture
+document.getElementById('start-overlay').addEventListener('click', () => {
+  AudioEngine.init();
+  window._enableInput();
+  document.getElementById('start-overlay').style.display = 'none';
+  canvas.focus();
+});
+
+// Boot render loop
+requestAnimationFrame((ts) => { lastTime = ts; render(ts); });
+</script>
+
+</body>
+</html>
